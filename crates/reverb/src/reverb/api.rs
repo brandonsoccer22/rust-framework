@@ -1,7 +1,6 @@
 //! The HTTP API that applications publish events through and read channel details from. Each
 //! request carries a signature made with the application's secret.
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -14,9 +13,9 @@ use indexmap::IndexMap;
 use md5::{Digest, Md5};
 use serde_json::{Map, Value, json};
 
-use super::Shared;
 use super::app::{App, UsersError};
 use super::channel::Info;
+use super::{Publication, Shared};
 use crate::crypt::hmac;
 
 /// How far a request's `auth_timestamp` may be from the server's clock, in seconds.
@@ -25,6 +24,7 @@ const SIGNATURE_TOLERANCE: i64 = 600;
 /// A request whose signature matches its application's secret.
 pub(super) struct Signed {
     app: Arc<App>,
+    #[cfg(feature = "scaling")]
     shared: Arc<Shared>,
     query: BTreeMap<String, String>,
     body: Bytes,
@@ -60,6 +60,7 @@ impl FromRequest<Arc<Shared>> for Signed {
 
         Ok(Self {
             app,
+            #[cfg(feature = "scaling")]
             shared: Arc::clone(shared),
             query,
             body,
@@ -127,24 +128,19 @@ fn json_body(body: &[u8]) -> Result<Map<String, Value>, Refusal> {
     }
 }
 
-/// One validated application publication. The local path borrows the HTTP body fields.
-#[cfg_attr(feature = "scaling", derive(serde::Serialize, serde::Deserialize))]
-pub(super) struct Publication<'a> {
-    pub name: Cow<'a, str>,
-    pub data: Cow<'a, str>,
-    pub channels: Vec<String>,
-    pub except: Option<Cow<'a, str>>,
-}
-
-impl Publication<'_> {
-    pub(super) fn deliver(&self, app: &App) {
-        app.publish(&self.name, &self.data, &self.channels, self.except.as_deref());
-    }
-}
-
 impl Signed {
     async fn publish(&self, events: &[Publication<'_>]) -> Result<(), Refusal> {
-        self.shared.publish(&self.app, events).await
+        #[cfg(feature = "scaling")]
+        if let Some(broker) = &self.shared.broker {
+            return broker
+                .publish(&self.app, events)
+                .await
+                .map_err(|_| Refusal::Unavailable);
+        }
+        for event in events {
+            event.deliver(&self.app);
+        }
+        Ok(())
     }
 }
 

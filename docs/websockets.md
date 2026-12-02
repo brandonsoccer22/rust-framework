@@ -23,7 +23,7 @@ Laravel ships with Reverb, a local WebSocket server so you can develop realtime 
 
 For example, while building an order tracking page, you can start Reverb alongside your application, dispatch an `OrderShipped` event from a handler, and watch the update arrive in your browser over a local WebSocket connection.
 
-This server is for local development. When you deploy to production, switch your credentials to managed Reverb on [Laravel Cloud](https://laravel.com/cloud). To learn how to broadcast events, authorize private and presence channels, and subscribe from the browser with Echo, check out the [broadcasting guide](broadcasting.md).
+For self-hosted replicas, see [sharing application broadcasts](#sharing-application-broadcasts). [Laravel Cloud](https://laravel.com/cloud) provides managed Reverb. To learn how to broadcast events, authorize private and presence channels, and subscribe from the browser with Echo, check out the [broadcasting guide](broadcasting.md).
 
 <a name="the-pusher-protocol"></a>
 ### The Pusher protocol
@@ -260,6 +260,7 @@ different channel for each environment. Redis and Valkey are supported. Use
 Signed HTTP application broadcasts, including batches, pass through the broker
 before local delivery. Client events, presence membership, cache replay and
 channel statistics remain local to each server. Pub/sub has no durable replay.
+The publish response acknowledges acceptance by the broker. It does not acknowledge receipt by each subscriber.
 If a replica loses its subscription or overflows its bounded receive queue,
 its health endpoint returns HTTP 503 and its sockets close. The replica
 resubscribes automatically. Applications that require gap recovery should
@@ -267,6 +268,6 @@ reload or replay their own state when clients reconnect.
 
 ## Production
 
-The `reverb:start` server is for local development. It keeps connections and channel state in memory. The optional broker shares application broadcasts across instances.
+The `reverb:start` server keeps connections and channel state in memory. The optional broker shares application broadcasts across self-hosted instances.
 
 In production, use managed Reverb on [Laravel Cloud](https://laravel.com/cloud), which handles TLS and scaling for you. Point your production `REVERB_APP_ID`, `REVERB_APP_KEY`, `REVERB_APP_SECRET`, `REVERB_HOST`, `REVERB_PORT`, and `REVERB_SCHEME` variables at your Laravel Cloud Reverb cluster, and your application will publish to it without running `reverb:start`.

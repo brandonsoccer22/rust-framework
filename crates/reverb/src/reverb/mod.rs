@@ -43,6 +43,21 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How many activity lines may wait to be printed before the server drops new ones.
 const LOG_CAPACITY: usize = 1024;
 
+/// One validated application publication. The local path borrows the HTTP body fields.
+#[cfg_attr(feature = "scaling", derive(serde::Serialize, serde::Deserialize))]
+struct Publication<'a> {
+    name: std::borrow::Cow<'a, str>,
+    data: std::borrow::Cow<'a, str>,
+    channels: Vec<String>,
+    except: Option<std::borrow::Cow<'a, str>>,
+}
+
+impl Publication<'_> {
+    fn deliver(&self, app: &App) {
+        app.publish(&self.name, &self.data, &self.channels, self.except.as_deref());
+    }
+}
+
 /// State that every request and connection shares.
 struct Shared {
     apps: Vec<Arc<App>>,
@@ -63,17 +78,6 @@ fn writers() -> Writers {
 }
 
 impl Shared {
-    async fn publish(&self, app: &App, events: &[api::Publication<'_>]) -> Result<(), api::Refusal> {
-        #[cfg(feature = "scaling")]
-        if let Some(broker) = &self.broker {
-            return broker.publish(app, events).await;
-        }
-        for event in events {
-            event.deliver(app);
-        }
-        Ok(())
-    }
-
     fn broker_ready(&self) -> bool {
         #[cfg(feature = "scaling")]
         if let Some(broker) = &self.broker {
