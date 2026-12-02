@@ -1,8 +1,8 @@
 //! Shared fan-out for application broadcasts. Valkey delivers a publication to every
 //! replica, including the one that accepted the HTTP request.
 
+use std::borrow::Cow;
 use std::io;
-use std::sync::{PoisonError, RwLock};
 use std::time::Duration;
 
 use redis::aio::{ConnectionManager, MultiplexedConnection};
@@ -11,9 +11,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::time::{sleep, timeout};
 
-use super::Shared;
-use super::api::{Publication, Refusal};
 use super::app::App;
+use super::{Publication, Shared};
 use crate::config::reverb::Scaling;
 use crate::crypt::hmac;
 
@@ -34,16 +33,40 @@ pub(super) struct Broker {
     channel: String,
     // Each subscriber connection owns a sender. Dropping it permanently
     // invalidates its sockets, even if a new subscription is already active.
-    active: RwLock<Option<watch::Receiver<()>>>,
+    active: watch::Sender<Option<watch::Receiver<()>>>,
     max_payload: usize,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Envelope<'a> {
-    app: &'a str,
+    #[serde(borrow)]
+    app: Cow<'a, str>,
     signature: &'a str,
     #[serde(borrow)]
     payload: &'a serde_json::value::RawValue,
+}
+
+/// The publish cannot be acknowledged by the shared broker.
+pub(super) struct Unavailable;
+
+impl Envelope<'_> {
+    fn parts<'a>(&'a self, channel: &'a str, lengths: &'a [[u8; 8]; 2]) -> [&'a [u8]; 6] {
+        [
+            b"reverb:rust:v1",
+            &lengths[0],
+            channel.as_bytes(),
+            &lengths[1],
+            self.app.as_bytes(),
+            self.payload.get().as_bytes(),
+        ]
+    }
+
+    fn lengths(&self, channel: &str) -> [[u8; 8]; 2] {
+        [
+            (channel.len() as u64).to_be_bytes(),
+            (self.app.len() as u64).to_be_bytes(),
+        ]
+    }
 }
 
 impl Broker {
@@ -69,7 +92,7 @@ impl Broker {
             publisher,
             pending: Semaphore::new(MAX_PENDING_PUBLISHES),
             channel: config.channel.clone(),
-            active: RwLock::new(None),
+            active: watch::Sender::new(None),
             // The canonical event array repeats field names and channel metadata.
             max_payload: max_request.saturating_mul(2).saturating_add(4096),
         };
@@ -117,34 +140,28 @@ impl Broker {
     }
 
     pub(super) fn subscription(&self) -> Option<watch::Receiver<()>> {
-        self.active.read().unwrap_or_else(PoisonError::into_inner).clone()
+        self.active.borrow().clone()
     }
 
-    pub(super) async fn publish(&self, app: &App, events: &[Publication<'_>]) -> Result<(), Refusal> {
+    pub(super) async fn publish(&self, app: &App, events: &[Publication<'_>]) -> Result<(), Unavailable> {
         if self.subscription().is_none() {
-            return Err(Refusal::Unavailable);
+            return Err(Unavailable);
         }
-        let _slot = self.pending.try_acquire().map_err(|_| Refusal::Unavailable)?;
-        let payload = serde_json::value::to_raw_value(events).map_err(|_| Refusal::Unavailable)?;
+        let _slot = self.pending.try_acquire().map_err(|_| Unavailable)?;
+        let payload = serde_json::value::to_raw_value(events).map_err(|_| Unavailable)?;
+        let mut envelope = Envelope {
+            app: app.settings.id.as_str().into(),
+            signature: "",
+            payload: &payload,
+        };
         let signature = hmac::sign(
             app.settings.secret.as_bytes(),
-            [
-                "reverb:rust:v1\n",
-                self.channel.as_str(),
-                "\n",
-                app.settings.id.as_str(),
-                "\n",
-                payload.get(),
-            ],
+            envelope.parts(&self.channel, &envelope.lengths(&self.channel)),
         );
-        let envelope = serde_json::to_vec(&Envelope {
-            app: &app.settings.id,
-            signature: &signature,
-            payload: &payload,
-        })
-        .map_err(|_| Refusal::Unavailable)?;
+        envelope.signature = &signature;
+        let envelope = serde_json::to_vec(&envelope).map_err(|_| Unavailable)?;
         if envelope.len() > self.max_payload {
-            return Err(Refusal::Unavailable);
+            return Err(Unavailable);
         }
         let mut connection = self.publisher.clone();
         match timeout(
@@ -157,7 +174,7 @@ impl Broker {
         .await
         {
             Ok(Ok(count)) if count > 0 => Ok(()),
-            _ => Err(Refusal::Unavailable),
+            _ => Err(Unavailable),
         }
     }
 
@@ -168,19 +185,12 @@ impl Broker {
         let Ok(envelope) = serde_json::from_slice::<Envelope<'_>>(bytes) else {
             return;
         };
-        let Some(app) = shared.app_by_id(envelope.app) else {
+        let Some(app) = shared.app_by_id(&envelope.app) else {
             return;
         };
         if !hmac::verify(
             app.settings.secret.as_bytes(),
-            [
-                "reverb:rust:v1\n",
-                self.channel.as_str(),
-                "\n",
-                envelope.app,
-                "\n",
-                envelope.payload.get(),
-            ],
+            envelope.parts(&self.channel, &envelope.lengths(&self.channel)),
             envelope.signature,
         ) {
             return;
@@ -195,10 +205,7 @@ impl Broker {
     pub(super) async fn listen(&self, shared: &Shared, mut subscriber: Subscription) {
         loop {
             let (generation, active) = watch::channel(());
-            self.active
-                .write()
-                .unwrap_or_else(PoisonError::into_inner)
-                .replace(active);
+            self.active.send_replace(Some(active));
             loop {
                 tokio::select! {
                     biased;
@@ -209,7 +216,7 @@ impl Broker {
                     },
                 }
             }
-            self.active.write().unwrap_or_else(PoisonError::into_inner).take();
+            self.active.send_replace(None);
             drop(generation);
             drop(subscriber);
             tracing::warn!("Reverb scaling subscription disconnected");
@@ -223,5 +230,43 @@ impl Broker {
                 delay = (delay * 2).min(Duration::from_secs(5));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signed_envelope_preserves_escaped_ids_and_separates_topics() {
+        let payload = serde_json::value::to_raw_value(&["published"]).unwrap();
+        let mut envelope = Envelope {
+            app: "app\"id".into(),
+            signature: "",
+            payload: &payload,
+        };
+        let channel = "deploy\nreverb";
+        let signature = hmac::sign(b"secret", envelope.parts(channel, &envelope.lengths(channel)));
+        envelope.signature = &signature;
+
+        let json = serde_json::to_vec(&envelope).unwrap();
+        let decoded: Envelope<'_> = serde_json::from_slice(&json).unwrap();
+        assert_eq!(decoded.app, "app\"id");
+        assert!(hmac::verify(
+            b"secret",
+            decoded.parts(channel, &decoded.lengths(channel)),
+            decoded.signature
+        ));
+
+        let other = "deploy";
+        let shifted = Envelope {
+            app: "reverb\napp\"id".into(),
+            ..decoded
+        };
+        assert!(!hmac::verify(
+            b"secret",
+            shifted.parts(other, &shifted.lengths(other)),
+            shifted.signature
+        ));
     }
 }
