@@ -243,8 +243,30 @@ laravel reverb:start --debug
 With `--debug` enabled, Reverb prints connections opening and closing, channel subscriptions and unsubscriptions, whispers, published events with their recipient counts, and protocol errors.
 
 <a name="production"></a>
+## Sharing application broadcasts
+
+Enable the `reverb-scaling` Cargo feature and opt in on each self-hosted replica:
+
+```ini
+REVERB_SCALING_ENABLED=true
+REVERB_SCALING_URL=redis://127.0.0.1:6379
+REVERB_SCALING_CHANNEL=my-app:production:reverb
+```
+
+All replicas need the same application credentials and broker channel. Use a
+different channel for each environment. Redis and Valkey are supported. Use
+`rediss://` for TLS.
+
+Signed HTTP application broadcasts, including batches, pass through the broker
+before local delivery. Client events, presence membership, cache replay and
+channel statistics remain local to each server. Pub/sub has no durable replay.
+If a replica loses its subscription or overflows its bounded receive queue,
+its health endpoint returns HTTP 503 and its sockets close. The replica
+resubscribes automatically. Applications that require gap recovery should
+reload or replay their own state when clients reconnect.
+
 ## Production
 
-The `reverb:start` server is for local development. It runs in a single process, keeps all connections and channel state in memory, and does not scale across multiple servers.
+The `reverb:start` server is for local development. It keeps connections and channel state in memory. The optional broker shares application broadcasts across instances.
 
 In production, use managed Reverb on [Laravel Cloud](https://laravel.com/cloud), which handles TLS and scaling for you. Point your production `REVERB_APP_ID`, `REVERB_APP_KEY`, `REVERB_APP_SECRET`, `REVERB_HOST`, `REVERB_PORT`, and `REVERB_SCHEME` variables at your Laravel Cloud Reverb cluster, and your application will publish to it without running `reverb:start`.

@@ -2986,6 +2986,7 @@ dependencies = [
  "laravel-rust-core",
  "libc",
  "md-5",
+ "redis",
  "rustls",
  "serde",
  "serde_json",
@@ -2993,6 +2994,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-tungstenite",
  "tower",
+ "tracing",
  "url",
 ]
 

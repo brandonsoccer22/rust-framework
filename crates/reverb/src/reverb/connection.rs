@@ -7,7 +7,7 @@ use std::time::Duration;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use futures_util::{FutureExt as _, SinkExt as _};
 use tokio::sync::{Notify, Semaphore, SemaphorePermit, mpsc, watch};
 use tokio::time::{Instant, sleep_until, timeout};
@@ -42,6 +42,9 @@ pub(super) async fn upgrade(
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
+    if !shared.broker_ready() {
+        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     let app = shared.app_by_key(&key);
     let origin = headers
         .get(axum::http::header::ORIGIN)
@@ -172,6 +175,18 @@ enum Closing {
 impl Connection {
     async fn open(socket: WebSocket, app: Arc<App>, origin: Option<&str>, shared: &Shared) {
         let shutdown = shared.shutdown.subscribe();
+        #[cfg(feature = "scaling")]
+        let broker = match &shared.broker {
+            Some(broker) => match broker.subscription() {
+                Some(subscription) => Some(subscription),
+                None => {
+                    let mut socket = socket;
+                    let _ = timeout(WRITE_TIMEOUT, socket.send(WsMessage::Close(None))).await;
+                    return;
+                }
+            },
+            None => None,
+        };
         if !allows(&app.settings.allowed_origins, origin) {
             refuse(socket, PusherError::OriginNotAllowed).await;
             return;
@@ -194,21 +209,44 @@ impl Connection {
             session,
         };
 
-        connection.run(inbox, &closer, shutdown).await;
+        connection
+            .run(
+                inbox,
+                &closer,
+                shutdown,
+                #[cfg(feature = "scaling")]
+                broker,
+            )
+            .await;
     }
 
-    async fn run(&mut self, mut inbox: mpsc::Receiver<Frame>, closer: &Notify, mut shutdown: watch::Receiver<bool>) {
+    async fn run(
+        &mut self,
+        mut inbox: mpsc::Receiver<Frame>,
+        closer: &Notify,
+        mut shutdown: watch::Receiver<bool>,
+        #[cfg(feature = "scaling")] broker: Option<watch::Receiver<()>>,
+    ) {
         // Each wait outlives the loop's iterations, so a message doesn't register new ones...
         let stopped = async move {
             let _ = shutdown.wait_for(|stopped| *stopped).await;
         };
+        let stopped_for_broker = async {
+            #[cfg(feature = "scaling")]
+            if let Some(mut broker) = broker {
+                let _ = broker.changed().await;
+                return;
+            }
+            std::future::pending::<()>().await;
+        };
         let closed = closer.notified();
         let check = sleep_until(self.liveness.deadline);
-        tokio::pin!(stopped, closed, check);
+        tokio::pin!(stopped, stopped_for_broker, closed, check);
 
         let closing = loop {
             tokio::select! {
                 () = &mut stopped => break Closing::Server,
+                () = &mut stopped_for_broker => break Closing::Server,
                 () = &mut closed => break Closing::Server,
                 Some(frame) = inbox.recv() => {
                     if !self.deliver(frame, &mut inbox).await {
