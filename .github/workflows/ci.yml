@@ -138,6 +138,9 @@ jobs:
             --skip redis::cluster_connections_route_concurrent_commands_across_nodes \
             --skip cache_redis::values_spread_across_the_nodes_of_a_cluster
 
+      - name: Test Reverb with Redis
+        run: cargo test --locked -p laravel-rust-reverb --features scaling --lib -- --ignored reverb::tests::
+
       - name: Test attribute suite
         run: cargo test --all-features --test testing_attribute
 
