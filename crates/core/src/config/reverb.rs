@@ -41,6 +41,38 @@ pub struct Reverb {
     /// application when `REVERB_APP_ID` is set, and none otherwise.
     #[env(with = apps_from_env)]
     pub apps: Vec<App>,
+
+    /// Shared delivery for application broadcasts, when explicitly enabled.
+    #[env(with = scaling_from_env)]
+    pub scaling: Option<Scaling>,
+}
+
+/// A Redis-compatible broker shared by a deployment's Reverb replicas.
+#[derive(Clone)]
+pub struct Scaling {
+    /// The broker URL, including credentials if required.
+    pub url: String,
+    /// The broker topic, unique to this deployment.
+    pub channel: String,
+}
+
+impl fmt::Debug for Scaling {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Scaling")
+            .field("channel", &self.channel)
+            .finish_non_exhaustive()
+    }
+}
+
+fn scaling_from_env(env: &Env) -> Option<Scaling> {
+    env.get::<bool>("REVERB_SCALING_ENABLED")
+        .unwrap_or(false)
+        .then(|| Scaling {
+            url: env.get("REVERB_SCALING_URL").unwrap_or_default(),
+            channel: env
+                .get("REVERB_SCALING_CHANNEL")
+                .unwrap_or_else(|| "reverb:rust:v1".into()),
+        })
 }
 
 fn tls_from_env(env: &Env) -> Option<Tls> {

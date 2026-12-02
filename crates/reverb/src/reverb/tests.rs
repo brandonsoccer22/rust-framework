@@ -62,15 +62,43 @@ impl Server {
     async fn start(configure: impl FnOnce(&mut Settings)) -> Self {
         let mut settings = Settings::new("app", "key", SECRET);
         configure(&mut settings);
-        let reverb = Reverb {
-            apps: vec![settings.clone()],
+        Self::start_with(Reverb {
+            apps: vec![settings],
             ..Reverb::default()
+        })
+        .await
+    }
+
+    async fn start_with(reverb: Reverb) -> Self {
+        #[cfg(feature = "scaling")]
+        let (broker, subscriber) = match &reverb.scaling {
+            Some(config) => {
+                let (broker, subscriber) = super::broker::Broker::connect(config, reverb.max_request_size)
+                    .await
+                    .unwrap();
+                (Some(broker), Some(subscriber))
+            }
+            None => (None, None),
         };
         let shared = Arc::new(Shared {
-            apps: vec![Arc::new(App::new(settings, Log::default()))],
+            apps: reverb
+                .apps
+                .iter()
+                .cloned()
+                .map(|app| Arc::new(App::new(app, Log::default())))
+                .collect(),
             shutdown: tokio::sync::watch::Sender::new(false),
             writers: Arc::new(Writers::new(1, 0)),
+            #[cfg(feature = "scaling")]
+            broker,
         });
+        #[cfg(feature = "scaling")]
+        if let Some(subscriber) = subscriber {
+            let shared = Arc::clone(&shared);
+            tokio::spawn(async move {
+                shared.broker.as_ref().unwrap().listen(&shared, subscriber).await;
+            });
+        }
         let router = router(shared, &reverb);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -556,4 +584,47 @@ async fn serves_secure_websockets_with_the_configured_certificate() {
             .await
             .is_err()
     );
+}
+
+#[cfg(feature = "scaling")]
+#[tokio::test]
+#[ignore = "requires a local Valkey or Redis URL in REVERB_TEST_SCALING_URL"]
+async fn shares_a_signed_batch_between_two_replicas_once_and_excludes_the_sender() {
+    let url = std::env::var("REVERB_TEST_SCALING_URL").expect("local broker URL");
+    let id = super::channel::SocketId::unique();
+    let scaling = crate::config::reverb::Scaling {
+        url,
+        channel: format!("reverb:test:{}", id.as_str()),
+    };
+    let config = || Reverb {
+        apps: vec![Settings::new("app", "key", SECRET)],
+        scaling: Some(scaling.clone()),
+        ..Reverb::default()
+    };
+    let a = Server::start_with(config()).await;
+    let b = Server::start_with(config()).await;
+    let mut first = a.browser().await;
+    let mut second = b.browser().await;
+    let channel = "private-training";
+    first.subscribe(channel, None).await;
+    second.subscribe(channel, None).await;
+
+    let batch = json!({"batch":[
+        {"name":"first","data":"{\"sequence\":1}","channel":channel},
+        {"name":"second","data":"{\"sequence\":2}","channel":channel,"socket_id":first.id}
+    ]});
+    assert_eq!(
+        a.request("POST", "/apps/app/batch_events", Some(batch)).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(first.receive().await["data"]["sequence"], 1);
+    assert_eq!(second.receive().await["data"]["sequence"], 1);
+    assert_eq!(second.receive().await["data"]["sequence"], 2);
+    for browser in [&mut first, &mut second] {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), browser.socket.next())
+                .await
+                .is_err()
+        );
+    }
 }

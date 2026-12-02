@@ -1,6 +1,7 @@
 //! The HTTP API that applications publish events through and read channel details from. Each
 //! request carries a signature made with the application's secret.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -24,6 +25,7 @@ const SIGNATURE_TOLERANCE: i64 = 600;
 /// A request whose signature matches its application's secret.
 pub(super) struct Signed {
     app: Arc<App>,
+    shared: Arc<Shared>,
     query: BTreeMap<String, String>,
     body: Bytes,
 }
@@ -56,7 +58,12 @@ impl FromRequest<Arc<Shared>> for Signed {
             return Err(failure(StatusCode::UNAUTHORIZED, "Authentication signature invalid."));
         }
 
-        Ok(Self { app, query, body })
+        Ok(Self {
+            app,
+            shared: Arc::clone(shared),
+            query,
+            body,
+        })
     }
 }
 
@@ -98,12 +105,16 @@ pub(super) enum Refusal {
     NotAnObject,
     /// The event's fields are missing or have the wrong types.
     Invalid(IndexMap<String, Vec<String>>),
+    #[cfg(feature = "scaling")]
+    Unavailable,
 }
 
 impl IntoResponse for Refusal {
     fn into_response(self) -> Response {
         match self {
             Self::NotAnObject => failure(StatusCode::BAD_REQUEST, "The request body must be a JSON object."),
+            #[cfg(feature = "scaling")]
+            Self::Unavailable => failure(StatusCode::SERVICE_UNAVAILABLE, "Reverb broadcast broker unavailable."),
             Self::Invalid(errors) => (StatusCode::UNPROCESSABLE_ENTITY, Json(errors)).into_response(),
         }
     }
@@ -113,6 +124,27 @@ fn json_body(body: &[u8]) -> Result<Map<String, Value>, Refusal> {
     match serde_json::from_slice(body) {
         Ok(Value::Object(body)) => Ok(body),
         _ => Err(Refusal::NotAnObject),
+    }
+}
+
+/// One validated application publication. The local path borrows the HTTP body fields.
+#[cfg_attr(feature = "scaling", derive(serde::Serialize, serde::Deserialize))]
+pub(super) struct Publication<'a> {
+    pub name: Cow<'a, str>,
+    pub data: Cow<'a, str>,
+    pub channels: Vec<String>,
+    pub except: Option<Cow<'a, str>>,
+}
+
+impl Publication<'_> {
+    pub(super) fn deliver(&self, app: &App) {
+        app.publish(&self.name, &self.data, &self.channels, self.except.as_deref());
+    }
+}
+
+impl Signed {
+    async fn publish(&self, events: &[Publication<'_>]) -> Result<(), Refusal> {
+        self.shared.publish(&self.app, events).await
     }
 }
 
@@ -127,15 +159,16 @@ pub(super) async fn events(signed: Signed) -> Result<Response, Refusal> {
     errors.optional_string(&body, "info", "info");
     errors.respond()?;
 
-    signed.app.publish(
-        body["name"].as_str().unwrap_or_default(),
-        body["data"].as_str().unwrap_or_default(),
-        &channels,
-        body.get("socket_id").and_then(Value::as_str),
-    );
+    let event = Publication {
+        name: body["name"].as_str().unwrap_or_default().into(),
+        data: body["data"].as_str().unwrap_or_default().into(),
+        channels,
+        except: body.get("socket_id").and_then(Value::as_str).map(Into::into),
+    };
+    signed.publish(std::slice::from_ref(&event)).await?;
 
     Ok(match body.get("info").and_then(Value::as_str) {
-        Some(info) => Json(json!({ "channels": signed.app.info(&channels, &Info::parse(info)) })).into_response(),
+        Some(info) => Json(json!({ "channels": signed.app.info(&event.channels, &Info::parse(info)) })).into_response(),
         None => Json(json!({})).into_response(),
     })
 }
@@ -177,23 +210,32 @@ pub(super) async fn batch_events(signed: Signed) -> Result<Response, Refusal> {
     }
     errors.respond()?;
 
-    let mut results = Vec::new();
-    for item in items {
-        let channel = item["channel"].as_str().unwrap_or_default().to_owned();
-        let channels = [channel];
-        signed.app.publish(
-            item["name"].as_str().unwrap_or_default(),
-            item["data"].as_str().unwrap_or_default(),
-            &channels,
-            item.get("socket_id").and_then(Value::as_str),
-        );
-        results.push(item.get("info").and_then(Value::as_str).map(|info| {
-            let mut details = signed.app.info(&channels, &Info::parse(info));
-
-            details.remove(&channels[0]).unwrap_or_else(|| json!({}))
-        }));
+    let events: Vec<_> = items
+        .iter()
+        .map(|item| Publication {
+            name: item["name"].as_str().unwrap_or_default().into(),
+            data: item["data"].as_str().unwrap_or_default().into(),
+            channels: vec![item["channel"].as_str().unwrap_or_default().to_owned()],
+            except: item.get("socket_id").and_then(Value::as_str).map(Into::into),
+        })
+        .collect();
+    if !events.is_empty() {
+        signed.publish(&events).await?;
     }
 
+    let results: Vec<_> = items
+        .iter()
+        .zip(&events)
+        .map(|(item, event)| {
+            item.get("info").and_then(Value::as_str).map(|info| {
+                signed
+                    .app
+                    .info(&event.channels, &Info::parse(info))
+                    .remove(&event.channels[0])
+                    .unwrap_or_else(|| json!({}))
+            })
+        })
+        .collect();
     if results.iter().all(Option::is_none) {
         return Ok(Json(json!({ "batch": {} })).into_response());
     }
@@ -253,7 +295,10 @@ pub(super) async fn terminate_user(Path((_, user)): Path<(String, String)>, sign
 }
 
 /// `GET /up`: answers as long as the server runs.
-pub(super) async fn health() -> Response {
+pub(super) async fn health(axum::extract::State(shared): axum::extract::State<Arc<Shared>>) -> Response {
+    if !shared.broker_ready() {
+        return failure(StatusCode::SERVICE_UNAVAILABLE, "Reverb broadcast broker unavailable.");
+    }
     Json(json!({ "health": "OK" })).into_response()
 }
 

@@ -7,6 +7,8 @@
 
 mod api;
 mod app;
+#[cfg(feature = "scaling")]
+mod broker;
 mod channel;
 mod commands;
 mod connection;
@@ -48,6 +50,8 @@ struct Shared {
     shutdown: watch::Sender<bool>,
     /// The turns connections take to write while a broadcast reaches many of them.
     writers: Arc<Writers>,
+    #[cfg(feature = "scaling")]
+    broker: Option<broker::Broker>,
 }
 
 /// The server's [`Writers`]. Connections take turns once nearly every CPU is busy writing, which
@@ -59,6 +63,25 @@ fn writers() -> Writers {
 }
 
 impl Shared {
+    async fn publish(&self, app: &App, events: &[api::Publication<'_>]) -> Result<(), api::Refusal> {
+        #[cfg(feature = "scaling")]
+        if let Some(broker) = &self.broker {
+            return broker.publish(app, events).await;
+        }
+        for event in events {
+            event.deliver(app);
+        }
+        Ok(())
+    }
+
+    fn broker_ready(&self) -> bool {
+        #[cfg(feature = "scaling")]
+        if let Some(broker) = &self.broker {
+            return broker.subscription().is_some();
+        }
+        true
+    }
+
     fn app_by_key(&self, key: &str) -> Option<Arc<App>> {
         self.apps.iter().find(|app| app.settings.key == key).cloned()
     }
@@ -77,6 +100,20 @@ async fn serve(
     log: Log,
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
+    #[cfg(not(feature = "scaling"))]
+    if settings.scaling.is_some() {
+        return Err(std::io::Error::other(
+            "Reverb scaling requires the reverb-scaling Cargo feature",
+        ));
+    }
+    #[cfg(feature = "scaling")]
+    let (broker, subscriber) = match &settings.scaling {
+        Some(config) => {
+            let (broker, subscriber) = broker::Broker::connect(config, settings.max_request_size).await?;
+            (Some(broker), Some(subscriber))
+        }
+        None => (None, None),
+    };
     let shared = Arc::new(Shared {
         apps: settings
             .apps
@@ -85,6 +122,8 @@ async fn serve(
             .collect(),
         shutdown: watch::Sender::new(false),
         writers: Arc::new(writers()),
+        #[cfg(feature = "scaling")]
+        broker,
     });
     let closing = Arc::clone(&shared);
     let router = router(Arc::clone(&shared), settings);
@@ -93,19 +132,34 @@ async fn serve(
         closing.shutdown.send_replace(true);
     };
 
-    match tls {
-        None => {
-            // Send each message as soon as it's written, rather than wait to fill a packet...
-            let listener = listener.tap_io(|stream| {
-                let _ = stream.set_nodelay(true);
-            });
-            axum::serve(listener, router).with_graceful_shutdown(stopped).await?;
+    let server = async {
+        match tls {
+            None => {
+                // Send each message as soon as it's written, rather than wait to fill a packet...
+                let listener = listener.tap_io(|stream| {
+                    let _ = stream.set_nodelay(true);
+                });
+                axum::serve(listener, router).with_graceful_shutdown(stopped).await?;
+            }
+            Some(config) => {
+                let listener = tls::TlsListener::new(listener, config)?;
+                axum::serve(listener, router).with_graceful_shutdown(stopped).await?;
+            }
         }
-        Some(config) => {
-            let listener = tls::TlsListener::new(listener, config)?;
-            axum::serve(listener, router).with_graceful_shutdown(stopped).await?;
+
+        Ok::<(), std::io::Error>(())
+    };
+    #[cfg(feature = "scaling")]
+    if let (Some(broker), Some(subscriber)) = (&shared.broker, subscriber) {
+        tokio::select! {
+            result = server => result?,
+            () = broker.listen(&shared, subscriber) => unreachable!("running broker listener returned"),
         }
+    } else {
+        server.await?;
     }
+    #[cfg(not(feature = "scaling"))]
+    server.await?;
 
     // Upgraded connections outlive the HTTP server, so wait for them to send their close frames...
     let _ = tokio::time::timeout(CLOSE_TIMEOUT, shared.shutdown.closed()).await;
