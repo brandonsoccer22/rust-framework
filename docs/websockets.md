@@ -14,7 +14,10 @@
     - [Serving multiple applications](#serving-multiple-applications)
 - [Running the server](#running-the-server)
     - [Debugging](#debugging)
+- [Sharing application broadcasts](#sharing-application-broadcasts)
 - [Production](#production)
+    - [Self-hosted Reverb](#self-hosted-reverb)
+    - [Managed Reverb](#managed-reverb)
 
 <a name="introduction"></a>
 ## Introduction
@@ -50,7 +53,7 @@ The local Reverb server is enabled through the optional `reverb` Cargo feature, 
 laravel-rust = { version = "0.1", features = ["database-postgres", "redis", "sqs", "reverb"] }
 ```
 
-Enabling the `reverb` feature registers the `reverb:start` console command in your application. You need this feature only to run `reverb:start` locally. Publishing broadcasts to managed Reverb on [Laravel Cloud](https://laravel.com/cloud) works without it.
+Enabling the `reverb` feature registers the `reverb:start` console command in your application. Publishing broadcasts to a separately hosted Reverb server works without this feature.
 
 <a name="configuration"></a>
 ## Configuration
@@ -242,10 +245,10 @@ laravel reverb:start --debug
 
 With `--debug` enabled, Reverb prints connections opening and closing, channel subscriptions and unsubscriptions, whispers, published events with their recipient counts, and protocol errors.
 
-<a name="production"></a>
+<a name="sharing-application-broadcasts"></a>
 ## Sharing application broadcasts
 
-Enable the `reverb-scaling` Cargo feature and opt in on each self-hosted replica:
+Enable the `reverb-scaling` Cargo feature, which includes `reverb`. Set these variables on each self-hosted replica before running `laravel reverb:start`.
 
 ```ini
 REVERB_SCALING_ENABLED=true
@@ -266,8 +269,15 @@ its health endpoint returns HTTP 503 and its sockets close. The replica
 resubscribes automatically. Applications that require gap recovery should
 reload or replay their own state when clients reconnect.
 
+<a name="production"></a>
 ## Production
 
-The `reverb:start` server keeps connections and channel state in memory. The optional broker shares application broadcasts across self-hosted instances.
+<a name="self-hosted-reverb"></a>
+### Self-hosted Reverb
 
-In production, use managed Reverb on [Laravel Cloud](https://laravel.com/cloud), which handles TLS and scaling for you. Point your production `REVERB_APP_ID`, `REVERB_APP_KEY`, `REVERB_APP_SECRET`, `REVERB_HOST`, `REVERB_PORT`, and `REVERB_SCHEME` variables at your Laravel Cloud Reverb cluster, and your application will publish to it without running `reverb:start`.
+Run `laravel reverb:start` on each replica. Each replica keeps its WebSocket connections and channel state in memory. To deliver application broadcasts across replicas, configure a shared Redis or Valkey broker as described in [sharing application broadcasts](#sharing-application-broadcasts).
+
+<a name="managed-reverb"></a>
+### Managed Reverb
+
+[Laravel Cloud](https://laravel.com/cloud) provides managed Reverb and handles TLS and scaling for you. Point your production `REVERB_APP_ID`, `REVERB_APP_KEY`, `REVERB_APP_SECRET`, `REVERB_HOST`, `REVERB_PORT`, and `REVERB_SCHEME` variables at your Laravel Cloud Reverb cluster, and your application will publish to it without running `reverb:start`.

@@ -62,7 +62,8 @@
 //! | `sqs` | The `sqs` and `cloud` queue drivers |
 //! | `ses` | The `ses` mail transport |
 //! | `opentelemetry` | Trace export over OTLP, configured by the `OTEL_*` variables |
-//! | `reverb` | The `reverb:start` command, which runs a Reverb server for local development |
+//! | `reverb` | The `reverb:start` command for running the bundled Reverb server |
+//! | `reverb-scaling` | Shares application broadcasts across self-hosted Reverb replicas through Redis or Valkey |
 //! | `search` | Full-text search over models, in `laravel::search`. It needs a database driver feature too |
 //!
 //! Enabling `database` without a driver feature is a compile error, so enable a driver feature
