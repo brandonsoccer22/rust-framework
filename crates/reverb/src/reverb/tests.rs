@@ -588,9 +588,9 @@ async fn serves_secure_websockets_with_the_configured_certificate() {
 
 #[cfg(feature = "scaling")]
 #[tokio::test]
-#[ignore = "requires a local Valkey or Redis URL in REVERB_TEST_SCALING_URL"]
+#[ignore = "requires a local Valkey or Redis URL in LARAVEL_TEST_REDIS_URL"]
 async fn shares_a_signed_batch_between_two_replicas_once_and_excludes_the_sender() {
-    let url = std::env::var("REVERB_TEST_SCALING_URL").expect("local broker URL");
+    let url = std::env::var("LARAVEL_TEST_REDIS_URL").expect("local broker URL");
     let id = super::channel::SocketId::unique();
     let scaling = crate::config::reverb::Scaling {
         url,
@@ -627,4 +627,80 @@ async fn shares_a_signed_batch_between_two_replicas_once_and_excludes_the_sender
                 .is_err()
         );
     }
+}
+
+#[cfg(feature = "scaling")]
+#[tokio::test]
+#[ignore = "requires a local Valkey or Redis URL in LARAVEL_TEST_REDIS_URL"]
+async fn disconnects_stale_sockets_and_recovers_after_the_broker_returns() {
+    let url = std::env::var("LARAVEL_TEST_REDIS_URL").expect("local broker URL");
+    let client = redis::Client::open(url.as_str()).unwrap();
+    let redis::ConnectionAddr::Tcp(host, port) = client.get_connection_info().addr() else {
+        panic!("the broker outage fixture requires a TCP URL");
+    };
+    let upstream = (host.clone(), *port);
+    let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+    let address = listener.local_addr().unwrap();
+    let mut proxy_url = url::Url::parse(&url).unwrap();
+    proxy_url.set_host(Some("127.0.0.1")).unwrap();
+    proxy_url.set_port(Some(address.port())).unwrap();
+    let forward = || {
+        let listener = Arc::clone(&listener);
+        let upstream = upstream.clone();
+        tokio::spawn(async move {
+            let mut streams = tokio::task::JoinSet::new();
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let upstream = upstream.clone();
+                streams.spawn(async move {
+                    if let Ok(mut broker) = TcpStream::connect(upstream).await {
+                        let _ = tokio::io::copy_bidirectional(&mut socket, &mut broker).await;
+                    }
+                });
+            }
+        })
+    };
+    let proxy = forward();
+    let topic = super::channel::SocketId::unique();
+    let server = Server::start_with(Reverb {
+        apps: vec![Settings::new("app", "key", SECRET)],
+        scaling: Some(crate::config::reverb::Scaling {
+            url: proxy_url.into(),
+            channel: format!("reverb:test:{}", topic.as_str()),
+        }),
+        ..Reverb::default()
+    })
+    .await;
+    let channel = "private-training";
+    let mut browser = server.browser().await;
+    browser.subscribe(channel, None).await;
+    let event = json!({"name": "updated", "data": "{}", "channels": [channel]});
+
+    // Abort only this server's proxy. Other tests can continue using the same broker.
+    proxy.abort();
+    let _ = proxy.await;
+    let closed = tokio::time::timeout(Duration::from_secs(5), browser.socket.next())
+        .await
+        .expect("the old socket should be closed");
+    assert!(matches!(closed, Some(Ok(WsMessage::Close(_)))));
+    assert_eq!(
+        server.request("GET", "/up", None).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(server.publish(event.clone()).await.0, StatusCode::SERVICE_UNAVAILABLE);
+
+    let proxy = forward();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while server.request("GET", "/up", None).await.0 != StatusCode::OK {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the server should resubscribe");
+
+    let mut recovered = server.browser().await;
+    recovered.subscribe(channel, None).await;
+    assert_eq!(server.publish(event).await.0, StatusCode::OK);
+    assert_eq!(recovered.receive().await["event"], "updated");
+    proxy.abort();
 }
